@@ -1,0 +1,56 @@
+name: Daily Encrypted Neon DB Backup
+
+on:
+  schedule:
+    # 00:00 UTC = 02:00 Cairo time daily
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install PostgreSQL 16 client & age encryption
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client age
+
+      - name: Dump Neon PostgreSQL & Encrypt with age
+        env:
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          AGE_PUBLIC_KEY: ${{ secrets.AGE_PUBLIC_KEY }}
+        run: |
+          DATE=$(date +%F)
+          mkdir -p /tmp/backups
+          pg_dump --format=custom --no-owner --no-acl "$DIRECT_URL" -f "/tmp/backups/koroshina-${DATE}.dump"
+          age -r "$AGE_PUBLIC_KEY" -o "/tmp/backups/koroshina-${DATE}.dump.age" "/tmp/backups/koroshina-${DATE}.dump"
+          rm -f "/tmp/backups/koroshina-${DATE}.dump"
+
+      - name: Push encrypted backup (30-day rolling orphan branch)
+        env:
+          BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
+          BACKUP_REPO: ${{ secrets.BACKUP_REPO }} # e.g. MoustafaHashem/koroshina-backups
+        run: |
+          git config --global user.name "Koroshina Backup Bot"
+          git config --global user.email "backup@koroshina.me"
+          git clone --depth 1 "https://x-access-token:${BACKUP_REPO_TOKEN}@github.com/${BACKUP_REPO}.git" backup-repo || (mkdir backup-repo && cd backup-repo && git init)
+          cd backup-repo
+          cp /tmp/backups/*.dump.age .
+          # Keep only the 30 most recent encrypted backups
+          ls -1t koroshina-*.dump.age | tail -n +31 | xargs -r rm --
+          # Rebuild orphan branch so pruned dumps do not remain in git history
+          git checkout --orphan backups-clean
+          git add koroshina-*.dump.age
+          git commit -m "Encrypted DB backup $(date +%F)"
+          git branch -M backups
+          git push --force "https://x-access-token:${BACKUP_REPO_TOKEN}@github.com/${BACKUP_REPO}.git" backups
+
+      - name: Notify Telegram on Failure
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            -d "text=🚨 فشل النسخ الاحتياطي اليومي لقاعدة بيانات Koroshina! يرجى مراجعة GitHub Actions."
