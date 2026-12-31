@@ -3,6 +3,7 @@ import { getCurrentAdmin } from "@/server/auth/admin";
 import { uploadPublicImage } from "@/server/media/cloudinary";
 
 const MAX_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB
+const ALLOWED_FOLDERS = new Set(["products", "hero", "categories", "content"]);
 
 export async function POST(req: Request) {
   const admin = await getCurrentAdmin();
@@ -13,7 +14,8 @@ export async function POST(req: Request) {
   try {
     const formData = await req.formData();
     const file = formData.get("file");
-    const folder = String(formData.get("folder") || "products");
+    const rawFolder = String(formData.get("folder") || "products");
+    const folder = ALLOWED_FOLDERS.has(rawFolder) ? rawFolder : "products";
 
     if (!(file instanceof File)) {
       return NextResponse.json(
@@ -22,35 +24,25 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!file.type.startsWith("image/")) {
-      return NextResponse.json(
-        { error: "يُسمح برفع ملفات الصور فقط (JPG / PNG / WebP)." },
-        { status: 400 }
-      );
-    }
-
-    if (file.size > MAX_SIZE_BYTES) {
-      return NextResponse.json(
-        { error: "الحد الأقصى لحجم الصورة هو ٨ ميجابايت." },
-        { status: 400 }
-      );
-    }
-
-    const arrayBuffer = await file.arrayBuffer();
-    const base64 = Buffer.from(arrayBuffer).toString("base64");
-    const dataUri = `data:${file.type};base64,${base64}`;
-
-    const uploaded = await uploadPublicImage(dataUri, folder);
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const uploaded = await uploadPublicImage(buffer, folder, MAX_SIZE_BYTES);
     return NextResponse.json({
       ok: true,
       url: uploaded.url,
       publicId: uploaded.publicId,
+      width: uploaded.width,
+      height: uploaded.height,
     });
   } catch (err) {
     console.error("Admin image upload error:", err);
     return NextResponse.json(
-      { error: "تعذر رفع الصورة إلى Cloudinary حالياً." },
-      { status: 500 }
+      {
+        error:
+          err instanceof Error && err.message.startsWith("الملف")
+            ? err.message
+            : "تعذر رفع الصورة إلى Cloudinary حالياً.",
+      },
+      { status: 400 }
     );
   }
 }

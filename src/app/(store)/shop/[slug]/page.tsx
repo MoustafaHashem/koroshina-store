@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useState } from "react";
+import { use, useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -20,6 +20,7 @@ import { useAppStore } from "@/stores/app-store";
 import { useCartStore } from "@/stores/cart-store";
 import { ProductCard } from "@/components/store/ProductCard";
 import { cn, formatEGP, toArabicDigits } from "@/lib/format";
+import { trackEvent } from "@/lib/analytics";
 
 export default function ProductDetailPage({
   params,
@@ -58,6 +59,26 @@ export default function ProductDetailPage({
   const [revComment, setRevComment] = useState("");
   const [revImages, setRevImages] = useState<string[]>([]);
   const [revSubmitted, setRevSubmitted] = useState(false);
+
+  const productId = product?.id;
+  const productCode = product?.code;
+  const productName = product?.name;
+  const productPrice = product?.price;
+
+  useEffect(() => {
+    if (!productId || !productName || productPrice === undefined) return;
+    trackEvent("view_item", {
+      currency: "EGP",
+      value: Math.round(productPrice / 100),
+      items: [
+        {
+          item_id: productCode || productId,
+          item_name: productName,
+          price: Math.round(productPrice / 100),
+        },
+      ],
+    });
+  }, [productId, productCode, productName, productPrice]);
 
   if (!product) {
     return (
@@ -128,6 +149,18 @@ export default function ProductDetailPage({
       customName: product.allowCustomName ? customName : undefined,
       notes: product.allowNotes ? notes : undefined,
     });
+    trackEvent("add_to_cart", {
+      currency: "EGP",
+      value: Math.round((unitPrice * quantity) / 100),
+      items: [
+        {
+          item_id: product.code || product.id,
+          item_name: product.name,
+          price: Math.round(unitPrice / 100),
+          quantity,
+        },
+      ],
+    });
   };
 
   const handleShare = async () => {
@@ -140,26 +173,38 @@ export default function ProductDetailPage({
     }
   };
 
-  const handleReviewFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleReviewFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []).slice(0, 3);
-    const urls = files.map((f) => URL.createObjectURL(f));
-    setRevImages(urls);
+    const dataUrls: string[] = [];
+    for (const f of files) {
+      if (!f.type.startsWith("image/")) continue;
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.readAsDataURL(f);
+      });
+      if (dataUrl) dataUrls.push(dataUrl);
+    }
+    setRevImages(dataUrls);
   };
 
-  const handleReviewSubmit = (e: React.FormEvent) => {
+  const handleReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!revName.trim() || !revComment.trim()) return;
-    submitReview({
+    const res = await submitReview({
       productId: product.id,
       authorName: revName.trim(),
       rating: revRating,
       comment: revComment.trim(),
       images: revImages,
     });
-    setRevName("");
-    setRevComment("");
-    setRevImages([]);
-    setRevSubmitted(true);
+    if (res.ok) {
+      setRevName("");
+      setRevComment("");
+      setRevImages([]);
+      setRevSubmitted(true);
+    }
   };
 
   return (

@@ -55,6 +55,21 @@ export async function POST(req: Request) {
         return NextResponse.json({ ok: true });
       }
 
+      case "setDefaultAddress": {
+        const id = String(payload.id);
+        await prisma.$transaction([
+          prisma.address.updateMany({
+            where: { userId },
+            data: { isDefault: false },
+          }),
+          prisma.address.updateMany({
+            where: { id, userId },
+            data: { isDefault: true },
+          }),
+        ]);
+        return NextResponse.json({ ok: true });
+      }
+
       default:
         return NextResponse.json({ error: "Unknown action" }, { status: 400 });
     }

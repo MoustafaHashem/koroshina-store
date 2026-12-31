@@ -32,6 +32,13 @@ export async function GET(
     });
     publicId = reg?.receiptPublicId ?? null;
     format = reg?.receiptFormat ?? "jpg";
+  } else if (kind === "review") {
+    const img = await prisma.reviewImage.findUnique({
+      where: { id },
+      select: { publicId: true },
+    });
+    publicId = img?.publicId ?? null;
+    format = "jpg";
   }
 
   if (!publicId) {

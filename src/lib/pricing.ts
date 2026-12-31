@@ -14,6 +14,7 @@ import type {
 export interface QuotedLine {
   key: string;
   productId: string;
+  variantId?: string;
   productName: string;
   productCode: string;
   slug: string;
@@ -38,11 +39,14 @@ export interface QuotedLine {
 export interface QuoteInput {
   items: CartItemInput[];
   governorate?: string;
+  area?: string;
+  requireGovernorate?: boolean;
   couponCode?: string;
   usePoints?: boolean;
   userPointsBalance?: number;
   paymentChannel: PaymentChannel;
   paymentPlan: PaymentPlan;
+  now?: Date;
 }
 
 export interface QuoteContext {
@@ -63,6 +67,7 @@ export interface QuoteResult {
   discountTotal: number;
   discountSource: DiscountSource;
   discountLabel?: string;
+  appliedCouponId?: string;
   appliedCouponCode?: string;
   couponMessage?: string;
   shippingZone?: ShippingZone;
@@ -81,18 +86,41 @@ export interface QuoteResult {
   remainderCOD: number;
   estimatedPointsToEarn: number;
   hasMadeToOrder: boolean;
+  quoteHash: string;
 }
 
-function calcAutoDiscountsForLine(
+function isWithinDateWindow(
+  startsAt: string | undefined,
+  endsAt: string | undefined,
+  nowMs: number
+): boolean {
+  if (startsAt) {
+    const s = Date.parse(startsAt);
+    if (!Number.isNaN(s) && nowMs < s) return false;
+  }
+  if (endsAt) {
+    const e = Date.parse(endsAt);
+    if (!Number.isNaN(e) && nowMs > e) return false;
+  }
+  return true;
+}
+
+/**
+ * Picks the SINGLE BEST applicable auto-discount for a product line (never stacks multiple auto-discounts).
+ */
+function calcBestAutoDiscountForLine(
   product: Product,
   unitPrice: number,
-  discounts: Discount[]
-): { amount: number; labels: string[] } {
-  let total = 0;
-  const labels: string[] = [];
+  discounts: Discount[],
+  nowMs: number
+): { amount: number; label?: string } {
+  let bestAmount = 0;
+  let bestLabel: string | undefined;
 
   for (const d of discounts) {
     if (!d.isActive) continue;
+    if (!isWithinDateWindow(d.startsAt, d.endsAt, nowMs)) continue;
+
     const matches =
       d.scope === "STORE" ||
       (d.scope === "CATEGORY" && d.categoryId === product.categoryId) ||
@@ -100,19 +128,18 @@ function calcAutoDiscountsForLine(
       (d.scope === "PRODUCT" && d.productId === product.id);
     if (!matches) continue;
 
-    const remaining = Math.max(0, unitPrice - total);
-    if (remaining <= 0) break;
-
     const amount =
       d.type === "PERCENT"
-        ? Math.min(remaining, Math.round((unitPrice * d.value) / 100))
-        : Math.min(d.value, remaining);
-    if (amount > 0) {
-      total += amount;
-      labels.push(d.name);
+        ? Math.min(unitPrice, Math.round((unitPrice * d.value) / 100))
+        : Math.min(d.value, unitPrice);
+
+    if (amount > bestAmount) {
+      bestAmount = amount;
+      bestLabel = d.name;
     }
   }
-  return { amount: total, labels };
+
+  return { amount: bestAmount, label: bestLabel };
 }
 
 function calcMaterialsCostPerUnit(
@@ -128,21 +155,44 @@ function calcMaterialsCostPerUnit(
   return Math.min(value, unitPrice);
 }
 
+function buildQuoteHash(parts: {
+  subtotal: number;
+  discountTotal: number;
+  shippingCharged: number;
+  pointsRedeemed: number;
+  total: number;
+  depositAmount: number;
+  amountDueNow: number;
+  lineCount: number;
+}): string {
+  return [
+    parts.lineCount,
+    parts.subtotal,
+    parts.discountTotal,
+    parts.shippingCharged,
+    parts.pointsRedeemed,
+    parts.total,
+    parts.depositAmount,
+    parts.amountDueNow,
+  ].join(":");
+}
+
 /**
- * Pure, deterministic pricing & deposit engine.
- * Designed to be lifted directly into `src/server/pricing/engine.ts` in Phase 2.
+ * Pure, deterministic pricing & deposit engine (all money in integer piasters, 1 EGP = 100).
+ * Server is the sole source of truth; client calls /api/quote or uses this only for optimistic display.
  */
 export function calculateQuote(
   input: QuoteInput,
   ctx: QuoteContext
 ): QuoteResult {
+  const nowMs = (input.now ?? new Date()).getTime();
   const errors: string[] = [];
   const notices: string[] = [];
   const lines: QuotedLine[] = [];
 
   let subtotal = 0;
   let autoDiscountTotal = 0;
-  let autoDiscountLabel: string | undefined;
+  const autoDiscountLabels = new Set<string>();
 
   for (const item of input.items) {
     const product = ctx.products.find(
@@ -156,22 +206,38 @@ export function calculateQuote(
     const qty = Math.max(1, Math.min(20, Math.floor(item.quantity)));
     const colorOpt = item.colorOptionId
       ? product.options.find(
-          (o) => o.id === item.colorOptionId && o.type === "COLOR"
+          (o) =>
+            o.id === item.colorOptionId &&
+            o.type === "COLOR" &&
+            o.isAvailable
         )
       : undefined;
     const sizeOpt = item.sizeOptionId
       ? product.options.find(
-          (o) => o.id === item.sizeOptionId && o.type === "SIZE"
+          (o) =>
+            o.id === item.sizeOptionId &&
+            o.type === "SIZE" &&
+            o.isAvailable
         )
       : undefined;
+
+    if (item.colorOptionId && !colorOpt) {
+      errors.push(`اللون المختار غير متاح حالياً لمنتج "${product.name}".`);
+      continue;
+    }
+    if (item.sizeOptionId && !sizeOpt) {
+      errors.push(`المقاس المختار غير متاح حالياً لمنتج "${product.name}".`);
+      continue;
+    }
 
     const optionsDelta =
       (colorOpt?.priceDelta ?? 0) + (sizeOpt?.priceDelta ?? 0);
     const unitPrice = product.price + optionsDelta;
 
-    // Fulfillment & stock rule (per Q6: whole line converts to MTO if qty > stock)
+    // Fulfillment & stock rule (whole line converts to MTO if qty > stock)
     let fulfillment: Fulfillment = product.fulfillment;
     let convertedToMto = false;
+    let matchedVariantId: string | undefined;
 
     if (product.fulfillment === "READY_TO_SHIP") {
       const variant = product.variants.find(
@@ -188,16 +254,19 @@ export function calculateQuote(
         } else {
           errors.push(`الكمية المطلوبة غير متوفرة حالياً من "${product.name}".`);
         }
+      } else {
+        matchedVariantId = variant?.id;
       }
     }
 
-    const { amount: unitAutoDiscount, labels } = calcAutoDiscountsForLine(
+    const { amount: unitAutoDiscount, label } = calcBestAutoDiscountForLine(
       product,
       unitPrice,
-      ctx.discounts
+      ctx.discounts,
+      nowMs
     );
-    if (unitAutoDiscount > 0 && labels.length > 0 && !autoDiscountLabel) {
-      autoDiscountLabel = labels.join(" + ");
+    if (unitAutoDiscount > 0 && label) {
+      autoDiscountLabels.add(label);
     }
 
     const materialsCostPerUnit =
@@ -209,9 +278,24 @@ export function calculateQuote(
     subtotal += lineSubtotal;
     autoDiscountTotal += unitAutoDiscount * qty;
 
+    const sanitizedCustomName = product.allowCustomName
+      ? item.customName
+          ?.replace(/[\u0000-\u001F\u007F]/g, "")
+          .trim()
+          .slice(0, product.customNameMaxLen || 20) || undefined
+      : undefined;
+
+    const sanitizedNotes = product.allowNotes
+      ? item.notes
+          ?.replace(/[\u0000-\u001F\u007F]/g, "")
+          .trim()
+          .slice(0, 300) || undefined
+      : undefined;
+
     lines.push({
       key: item.key,
       productId: product.id,
+      variantId: matchedVariantId,
       productName: product.name,
       productCode: product.code,
       slug: product.slug,
@@ -229,14 +313,15 @@ export function calculateQuote(
       fulfillment,
       convertedToMto,
       materialsCostPerUnit,
-      customName: product.allowCustomName ? item.customName?.trim() : undefined,
-      notes: product.allowNotes ? item.notes?.trim() : undefined,
+      customName: sanitizedCustomName,
+      notes: sanitizedNotes,
     });
   }
 
   // Coupon evaluation
   let couponDiscountTotal = 0;
-  let appliedCouponCode: string | undefined;
+  let candidateCouponId: string | undefined;
+  let candidateCouponCode: string | undefined;
   let couponMessage: string | undefined;
 
   const trimmedCode = input.couponCode?.trim().toUpperCase();
@@ -244,7 +329,7 @@ export function calculateQuote(
     const coupon = ctx.coupons.find(
       (c) => c.code.toUpperCase() === trimmedCode && c.isActive
     );
-    if (!coupon) {
+    if (!coupon || !isWithinDateWindow(coupon.startsAt, coupon.endsAt, nowMs)) {
       couponMessage = "كود الخصم غير صحيح أو منتهي الصلاحية.";
     } else if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
       couponMessage = "تم استنفاد الحد الأقصى لاستخدام كود الخصم.";
@@ -259,67 +344,97 @@ export function calculateQuote(
           : lines
               .filter((l) => {
                 const p = ctx.products.find((pr) => pr.id === l.productId);
-                return p && coupon.categoryId === p.categoryId;
+                if (!p) return false;
+                if (coupon.scope === "CATEGORY")
+                  return coupon.categoryId === p.categoryId;
+                if (coupon.scope === "SUBSECTION")
+                  return coupon.subSectionId === p.subSectionId;
+                if (coupon.scope === "PRODUCT")
+                  return coupon.productId === p.id;
+                return false;
               })
               .reduce((acc, l) => acc + l.lineSubtotal, 0);
 
-      let rawCoupon =
-        coupon.type === "PERCENT"
-          ? Math.round((eligibleSubtotal * coupon.value) / 100)
-          : Math.min(coupon.value, eligibleSubtotal);
+      if (eligibleSubtotal <= 0) {
+        couponMessage = "كود الخصم لا ينطبق على المنتجات الموجودة في السلة.";
+      } else {
+        let rawCoupon =
+          coupon.type === "PERCENT"
+            ? Math.round((eligibleSubtotal * coupon.value) / 100)
+            : Math.min(coupon.value, eligibleSubtotal);
 
-      if (coupon.maxDiscount) {
-        rawCoupon = Math.min(rawCoupon, coupon.maxDiscount);
+        if (coupon.maxDiscount) {
+          rawCoupon = Math.min(rawCoupon, coupon.maxDiscount);
+        }
+        couponDiscountTotal = rawCoupon;
+        candidateCouponId = coupon.id;
+        candidateCouponCode = coupon.code;
       }
-      couponDiscountTotal = rawCoupon;
-      appliedCouponCode = coupon.code;
     }
   }
 
-  // Stackable discounts: automatic discounts + coupon code combine cleanly (capped at subtotal)
-  const combinedDiscount = Math.min(
-    subtotal,
-    autoDiscountTotal + couponDiscountTotal
-  );
-  let discountTotal = combinedDiscount;
+  // SINGLE DISCOUNT RULE: Auto-discount and Coupon NEVER stack; server applies max(auto, coupon)
+  let discountTotal = 0;
   let discountSource: DiscountSource = "NONE";
   let discountLabel: string | undefined;
+  let appliedCouponId: string | undefined;
+  let appliedCouponCode: string | undefined;
 
-  if (autoDiscountTotal > 0 && couponDiscountTotal > 0) {
+  if (couponDiscountTotal > 0 && couponDiscountTotal > autoDiscountTotal) {
+    discountTotal = Math.min(subtotal, couponDiscountTotal);
     discountSource = "COUPON";
-    discountLabel = `${autoDiscountLabel ?? "خصم تلقائي"} + كود (${appliedCouponCode})`;
-    couponMessage = "تم تطبيق كود الخصم بالإضافة إلى الخصم التلقائي ✨";
-  } else if (couponDiscountTotal > 0) {
-    discountSource = "COUPON";
-    discountLabel = `كود خصم (${appliedCouponCode})`;
+    discountLabel = `كود خصم (${candidateCouponCode})`;
+    appliedCouponId = candidateCouponId;
+    appliedCouponCode = candidateCouponCode;
     couponMessage = "تم تطبيق كود الخصم بنجاح ✨";
   } else if (autoDiscountTotal > 0) {
+    discountTotal = Math.min(subtotal, autoDiscountTotal);
     discountSource = "AUTO";
-    discountLabel = autoDiscountLabel ?? "خصم تلقائي";
-  } else {
-    discountTotal = 0;
+    discountLabel =
+      autoDiscountLabels.size > 0
+        ? Array.from(autoDiscountLabels).join(" / ")
+        : "خصم تلقائي";
+    if (candidateCouponCode) {
+      couponMessage = "تم تطبيق الخصم الأفضل لكِ تلقائياً ✨";
+    }
   }
 
   const merchAfterDiscount = Math.max(0, subtotal - discountTotal);
 
-  // Shipping
+  // Shipping lookup (exact governorate + area match first, then governorate default)
   const shippingZone = input.governorate
     ? ctx.shippingZones.find(
-        (z) => z.governorate === input.governorate && z.isCovered
+        (z) =>
+          z.governorate === input.governorate &&
+          z.isCovered &&
+          (input.area ? z.area === input.area : !z.area)
+      ) ??
+      ctx.shippingZones.find(
+        (z) => z.governorate === input.governorate && z.isCovered && !z.area
       )
     : undefined;
+
+  if (input.requireGovernorate && !shippingZone) {
+    errors.push("يرجى اختيار محافظة متاح التوصيل إليها.");
+  } else if (input.governorate && !shippingZone) {
+    errors.push("عذراً، الشحن غير متاح لهذه المحافظة حالياً.");
+  }
+
   const shippingZoneFee = shippingZone?.fee ?? 0;
 
   const threshold = ctx.settings.freeShippingThreshold;
   const qualifiesForFreeShipping =
-    threshold !== null && merchAfterDiscount >= threshold && subtotal > 0;
+    threshold !== null &&
+    threshold > 0 &&
+    merchAfterDiscount >= threshold &&
+    subtotal > 0;
   const shippingCharged = qualifiesForFreeShipping ? 0 : shippingZoneFee;
   const freeShippingRemaining =
-    threshold !== null && !qualifiesForFreeShipping
+    threshold !== null && threshold > 0 && !qualifiesForFreeShipping
       ? Math.max(0, threshold - merchAfterDiscount)
       : null;
 
-  // Loyalty points (can stack with applied discount; 1 point = pointValuePiasters)
+  // Loyalty points (CAN stack with the winning discount; 1 point = pointValuePiasters)
   const balance = Math.max(0, input.userPointsBalance ?? 0);
   const pointValuePiasters = ctx.settings.pointValuePiasters || 100;
   const maxRedeemMoney = Math.round(
@@ -338,11 +453,15 @@ export function calculateQuote(
   );
 
   // Deposit calculation:
-  // Ready items -> zone.fee (even if free shipping!)
+  // Ready items -> zone.fee (EVEN IF FREE SHIPPING!)
   // MTO items -> zone.fee + sum(materialsCostPerUnit * qty)
+  // Capped at total
   const internalMaterialsDeposit = lines.reduce(
     (acc, l) =>
-      acc + (l.fulfillment === "MADE_TO_ORDER" ? l.materialsCostPerUnit * l.quantity : 0),
+      acc +
+      (l.fulfillment === "MADE_TO_ORDER"
+        ? l.materialsCostPerUnit * l.quantity
+        : 0),
     0
   );
 
@@ -356,14 +475,26 @@ export function calculateQuote(
   const amountDueNow = effectivePlan === "FULL" ? total : depositAmount;
   const remainderCOD = Math.max(0, total - amountDueNow);
 
-  // Estimated points to earn (per Q4: products after discount - points used, excluding shipping)
+  // Estimated points to earn: products after discount - points used (excluding shipping)
   const eligibleForEarn = Math.max(0, merchAfterDiscount - pointsValue);
   const estimatedPointsToEarn = Math.floor(
-    ((eligibleForEarn * ctx.settings.loyaltyEarnPercent) / 100) /
+    (eligibleForEarn * ctx.settings.loyaltyEarnPercent) /
+      100 /
       pointValuePiasters
   );
 
   const hasMadeToOrder = lines.some((l) => l.fulfillment === "MADE_TO_ORDER");
+
+  const quoteHash = buildQuoteHash({
+    lineCount: lines.length,
+    subtotal,
+    discountTotal,
+    shippingCharged,
+    pointsRedeemed,
+    total,
+    depositAmount,
+    amountDueNow,
+  });
 
   return {
     lines,
@@ -375,7 +506,8 @@ export function calculateQuote(
     discountTotal,
     discountSource,
     discountLabel,
-    appliedCouponCode: discountSource === "COUPON" ? appliedCouponCode : undefined,
+    appliedCouponId,
+    appliedCouponCode,
     couponMessage,
     shippingZone,
     shippingZoneFee,
@@ -392,5 +524,6 @@ export function calculateQuote(
     remainderCOD,
     estimatedPointsToEarn,
     hasMadeToOrder,
+    quoteHash,
   };
 }

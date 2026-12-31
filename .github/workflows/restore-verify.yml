@@ -1,0 +1,74 @@
+name: Weekly Encrypted Backup Restore Verification
+
+on:
+  schedule:
+    # Every Sunday at 03:00 UTC (05:00 Cairo)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+jobs:
+  verify-restore:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: verify_password
+          POSTGRES_DB: koroshina_verify
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Install PostgreSQL 17 client & age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release age
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17
+
+      - name: Download & Decrypt Latest Backup
+        env:
+          BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
+          BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+          AGE_SECRET_KEY: ${{ secrets.AGE_SECRET_KEY }}
+        run: |
+          git clone --depth 1 --branch backups --single-branch \
+            "https://x-access-token:${BACKUP_REPO_TOKEN}@github.com/${BACKUP_REPO}.git" backup-repo
+          LATEST=$(ls -1t backup-repo/koroshina-*.dump.age | head -n 1)
+          echo "Verifying latest backup: $LATEST"
+          test -n "$LATEST"
+          printf '%s\n' "$AGE_SECRET_KEY" > /tmp/age-key.txt
+          chmod 600 /tmp/age-key.txt
+          age -d -i /tmp/age-key.txt -o /tmp/restore.dump "$LATEST"
+          rm -f /tmp/age-key.txt
+
+      - name: Restore into Postgres 17 & Run Sanity Checks
+        env:
+          PGPASSWORD: verify_password
+        run: |
+          pg_restore --no-owner --no-acl -h 127.0.0.1 -U postgres -d koroshina_verify /tmp/restore.dump
+          psql -h 127.0.0.1 -U postgres -d koroshina_verify -v ON_ERROR_STOP=1 -c '
+            SELECT count(*) AS categories FROM "Category";
+            SELECT count(*) AS settings FROM "StoreSetting";
+            SELECT count(*) AS orders FROM "Order";
+            SELECT count(*) AS products FROM "Product";
+          '
+
+      - name: Notify Telegram on Failure
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            -d "text=🚨 فشل اختبار استعادة النسخة الاحتياطية لقاعدة بيانات Koroshina! يرجى المراجعة فوراً."

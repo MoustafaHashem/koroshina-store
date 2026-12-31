@@ -13,9 +13,7 @@ const serverEnvSchema = z.object({
   TELEGRAM_CHAT_ID: z.string().min(1, "TELEGRAM_CHAT_ID is required"),
   NEXT_PUBLIC_SITE_URL: z
     .string()
-    .url()
-    .optional()
-    .default("http://localhost:3000"),
+    .url("NEXT_PUBLIC_SITE_URL must be a valid URL"),
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;

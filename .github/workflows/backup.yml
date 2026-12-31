@@ -10,10 +10,15 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     steps:
-      - name: Install PostgreSQL 16 client & age encryption
+      - name: Install PostgreSQL 17 client (matching Neon) & age encryption
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client age
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release age
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17
 
       - name: Dump Neon PostgreSQL & Encrypt with age
         env:
@@ -33,17 +38,25 @@ jobs:
         run: |
           git config --global user.name "Koroshina Backup Bot"
           git config --global user.email "backup@koroshina.me"
-          git clone --depth 1 "https://x-access-token:${BACKUP_REPO_TOKEN}@github.com/${BACKUP_REPO}.git" backup-repo || (mkdir backup-repo && cd backup-repo && git init)
-          cd backup-repo
+          REPO_URL="https://x-access-token:${BACKUP_REPO_TOKEN}@github.com/${BACKUP_REPO}.git"
+          # Clone the existing `backups` branch so previous dumps are preserved for 30-day rolling retention
+          if git clone --depth 1 --branch backups --single-branch "$REPO_URL" backup-repo; then
+            cd backup-repo
+          else
+            mkdir -p backup-repo
+            cd backup-repo
+            git init
+          fi
           cp /tmp/backups/*.dump.age .
           # Keep only the 30 most recent encrypted backups
           ls -1t koroshina-*.dump.age | tail -n +31 | xargs -r rm --
           # Rebuild orphan branch so pruned dumps do not remain in git history
           git checkout --orphan backups-clean
+          git rm -rf --cached . >/dev/null 2>&1 || true
           git add koroshina-*.dump.age
           git commit -m "Encrypted DB backup $(date +%F)"
           git branch -M backups
-          git push --force "https://x-access-token:${BACKUP_REPO_TOKEN}@github.com/${BACKUP_REPO}.git" backups
+          git push --force "$REPO_URL" backups
 
       - name: Notify Telegram on Failure
         if: failure()

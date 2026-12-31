@@ -95,6 +95,7 @@ export default function AdminProductsPage() {
   const [allowNotes, setAllowNotes] = useState(true);
   const [isBestSeller, setIsBestSeller] = useState(false);
   const [isNewArrival, setIsNewArrival] = useState(true);
+  const [variantStock, setVariantStock] = useState<Record<string, number>>({});
 
   // Images
   const [productImages, setProductImages] = useState<string[]>([
@@ -233,6 +234,16 @@ export default function AdminProductsPage() {
     setEnableSizes(existingSizes.length > 0);
     setSelectedSizes(existingSizes);
 
+    const stockMap: Record<string, number> = {};
+    for (const v of p.variants) {
+      const cLabel =
+        p.options.find((o) => o.id === v.colorOptionId)?.label ?? "";
+      const sLabel =
+        p.options.find((o) => o.id === v.sizeOptionId)?.label ?? "";
+      stockMap[`${cLabel}::${sLabel}`] = v.stock;
+    }
+    setVariantStock(stockMap);
+
     setAllowCustomName(p.allowCustomName);
     setAllowNotes(p.allowNotes);
     setIsBestSeller(p.isBestSeller);
@@ -312,6 +323,32 @@ export default function AdminProductsPage() {
         : []),
     ];
 
+    const colorList = enableColors && selectedColors.length > 0 ? selectedColors : [{ label: "", hexColor: "" }];
+    const sizeList = enableSizes && selectedSizes.length > 0 ? selectedSizes : [{ label: "", priceDeltaEgp: 0 }];
+
+    const builtVariants =
+      fulfillment === "READY_TO_SHIP"
+        ? colorList.flatMap((c) =>
+            sizeList.map((s) => {
+              const key = `${c.label}::${s.label}`;
+              const colorOpt = builtOptions.find(
+                (o) => o.type === "COLOR" && o.label === c.label
+              );
+              const sizeOpt = builtOptions.find(
+                (o) => o.type === "SIZE" && o.label === s.label
+              );
+              return {
+                id: `${id}-v-${c.label}-${s.label}`,
+                colorOptionId: colorOpt?.id,
+                sizeOptionId: sizeOpt?.id,
+                colorLabel: c.label || undefined,
+                sizeLabel: s.label || undefined,
+                stock: Math.max(0, Number(variantStock[key] ?? 0)),
+              };
+            })
+          )
+        : editing?.variants ?? [];
+
     const product: Product = {
       id,
       code: code.trim() || "P000",
@@ -338,13 +375,13 @@ export default function AdminProductsPage() {
       status: "ACTIVE",
       images: productImages.length > 0 ? productImages : [IMAGE_CHOICES[0]],
       options: builtOptions,
-      variants: editing?.variants ?? [],
+      variants: builtVariants,
       ratingAvg: editing?.ratingAvg ?? 5.0,
       ratingCount: editing?.ratingCount ?? 0,
       createdAt: editing?.createdAt ?? new Date().toISOString(),
     };
 
-    upsertProduct(product);
+    void upsertProduct(product);
     setModalOpen(false);
   };
 
@@ -654,6 +691,50 @@ export default function AdminProductsPage() {
                   </select>
                 </div>
               </div>
+
+              {fulfillment === "READY_TO_SHIP" && (
+                <div className="rounded-2xl border border-purple/20 bg-purple/5 p-3.5">
+                  <div className="mb-2 text-xs font-extrabold text-plum">
+                    مخزون القطع الجاهزة (لكل لون × مقاس)
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {(enableColors && selectedColors.length > 0
+                      ? selectedColors
+                      : [{ label: "", hexColor: "" }]
+                    ).flatMap((c) =>
+                      (enableSizes && selectedSizes.length > 0
+                        ? selectedSizes
+                        : [{ label: "", priceDeltaEgp: 0 }]
+                      ).map((s) => {
+                        const key = `${c.label}::${s.label}`;
+                        const label =
+                          [c.label, s.label].filter(Boolean).join(" / ") ||
+                          "الكمية المتاحة";
+                        return (
+                          <div
+                            key={key}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface px-3 py-2 text-xs"
+                          >
+                            <span className="font-bold text-ink">{label}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={variantStock[key] ?? 0}
+                              onChange={(e) =>
+                                setVariantStock((prev) => ({
+                                  ...prev,
+                                  [key]: Math.max(0, Number(e.target.value) || 0),
+                                }))
+                              }
+                              className="w-20 rounded-lg border border-border bg-cream px-2 py-1 text-center font-extrabold"
+                            />
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-3 gap-2">
                 <div>

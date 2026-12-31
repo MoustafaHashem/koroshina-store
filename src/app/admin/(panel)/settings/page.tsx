@@ -1,13 +1,11 @@
 "use client";
 
 import { useState } from "react";
-import { RotateCcw } from "lucide-react";
 import { useAppStore } from "@/stores/app-store";
 
 export default function AdminSettingsPage() {
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
-  const resetDemoData = useAppStore((s) => s.resetDemoData);
   const [saved, setSaved] = useState(false);
 
   const setField = <K extends keyof typeof settings>(
@@ -144,26 +142,6 @@ export default function AdminSettingsPage() {
             className="rounded-xl border border-border bg-cream px-3 py-2 text-end text-sm"
           />
         </div>
-      </section>
-
-      {/* Reset Demo Data */}
-      <section className="flex items-center justify-between rounded-3xl border border-border bg-cream-dark/60 p-5">
-        <div>
-          <div className="text-sm font-extrabold text-ink">
-            إعادة تعيين بيانات المعاينة (Phase 1)
-          </div>
-          <div className="text-xs text-muted">
-            استرجاع المنتجات والطلبات والإعدادات الافتراضية للتجربة من جديد
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={resetDemoData}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-purple/30 bg-surface px-4 py-2 text-xs font-bold text-purple hover:bg-purple hover:text-white"
-        >
-          <RotateCcw className="h-4 w-4" />
-          إعادة تعيين
-        </button>
       </section>
     </div>
   );

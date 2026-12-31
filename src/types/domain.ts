@@ -150,9 +150,14 @@ export interface Coupon {
   minSubtotal?: number;
   scope: DiscountScope;
   categoryId?: string;
+  subSectionId?: string;
+  productId?: string;
   usageLimit?: number;
+  perCustomerLimit?: number;
   usedCount: number;
   isActive: boolean;
+  startsAt?: string;
+  endsAt?: string;
 }
 
 export interface ShippingZone {
@@ -202,6 +207,7 @@ export interface LoyaltyTransaction {
 export interface OrderItem {
   id: string;
   productId: string;
+  variantId?: string;
   productName: string;
   productCode: string;
   image: string;

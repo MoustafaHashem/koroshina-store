@@ -12,7 +12,6 @@ import {
   X,
 } from "lucide-react";
 import { useAppStore } from "@/stores/app-store";
-import { calculateQuote } from "@/lib/pricing";
 import { ALLOWED_TRANSITIONS, ORDER_STATUS_META } from "@/lib/status";
 import { buildAdminStatusWhatsApp, buildWhatsAppLink } from "@/lib/whatsapp";
 import {
@@ -28,12 +27,10 @@ function AdminOrdersContent() {
   const searchParams = useSearchParams();
   const orders = useAppStore((s) => s.orders);
   const products = useAppStore((s) => s.products);
-  const discounts = useAppStore((s) => s.discounts);
-  const coupons = useAppStore((s) => s.coupons);
   const shippingZones = useAppStore((s) => s.shippingZones);
-  const settings = useAppStore((s) => s.settings);
   const transitionOrderStatus = useAppStore((s) => s.transitionOrderStatus);
-  const placeOrder = useAppStore((s) => s.placeOrder);
+  const createManualOrder = useAppStore((s) => s.createManualOrder);
+  const [manualError, setManualError] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
   const [search, setSearch] = useState("");
@@ -107,77 +104,38 @@ function AdminOrdersContent() {
     URL.revokeObjectURL(url);
   };
 
-  const handleManualCreate = (e: React.FormEvent) => {
+  const handleManualCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    setManualError(null);
     const prod = products.find((p) => p.id === mProductId);
     if (!prod || !mName.trim() || !mPhone.trim()) return;
 
-    const quote = calculateQuote(
-      {
-        items: [
-          {
-            key: `manual-${prod.id}`,
-            productId: prod.id,
-            colorOptionId: prod.options.find((o) => o.type === "COLOR")?.id,
-            sizeOptionId: prod.options.find((o) => o.type === "SIZE")?.id,
-            quantity: mQty,
-          },
-        ],
-        governorate: mGov,
-        paymentChannel: "INSTAPAY",
-        paymentPlan: "DEPOSIT_COD",
-      },
-      { products, discounts, coupons, shippingZones, settings }
-    );
-
-    const created = placeOrder({
+    const res = await createManualOrder({
       source: mSource,
       customerName: mName.trim(),
       phone: normalizeEgyptPhone(mPhone),
       governorate: mGov,
       addressLine: mAddr.trim() || "طلب يدوي عبر المحادثة",
-      items: quote.lines.map((l, idx) => ({
-        id: `oi-m-${Date.now()}-${idx}`,
-        productId: l.productId,
-        productName: l.productName,
-        productCode: l.productCode,
-        image: l.image,
-        colorLabel: l.colorLabel,
-        sizeLabel: l.sizeLabel,
-        unitBasePrice: l.unitBasePrice,
-        optionsDelta: l.optionsDelta,
-        unitPrice: l.unitPrice,
-        unitDiscount: l.unitAutoDiscount,
-        quantity: l.quantity,
-        lineTotal: l.lineSubtotal,
-        fulfillment: l.fulfillment,
-        materialsCostPerUnit: l.materialsCostPerUnit,
-      })),
-      subtotal: quote.subtotal,
-      discountTotal: quote.discountTotal,
-      discountSource: quote.discountSource,
-      discountLabel: quote.discountLabel,
-      pointsRedeemed: 0,
-      pointsValue: 0,
-      shippingZoneFee: quote.shippingZoneFee,
-      shippingCharged: quote.shippingCharged,
-      total: quote.total,
-      depositAmount: quote.depositAmount,
-      amountDueNow: quote.amountDueNow,
-      remainderCOD: quote.remainderCOD,
       paymentChannel: "INSTAPAY",
       paymentPlan: "DEPOSIT_COD",
-      status: "CONFIRMED",
-      depositForfeited: false,
-      pointsEarnRate: settings.loyaltyEarnPercent,
-      pointsEarned: 0,
-      pointsAwarded: false,
-      stockReleased: false,
-      termsAcceptedAt: new Date().toISOString(),
-      termsVersion: 1,
+      initialStatus: "CONFIRMED",
+      items: [
+        {
+          key: `manual-${prod.id}`,
+          productId: prod.id,
+          colorOptionId: prod.options.find((o) => o.type === "COLOR")?.id,
+          sizeOptionId: prod.options.find((o) => o.type === "SIZE")?.id,
+          quantity: mQty,
+        },
+      ],
     });
 
-    setSelectedId(created.id);
+    if (!res.ok) {
+      setManualError(res.error ?? "تعذر إنشاء الأوردر اليدوي.");
+      return;
+    }
+
+    if (res.id) setSelectedId(res.id);
     setManualOpen(false);
     setMName("");
     setMPhone("");
@@ -188,18 +146,29 @@ function AdminOrdersContent() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-extrabold text-ink">إدارة الطلبات</h1>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <a
+            href="/api/admin/export/orders?format=xlsx"
+            download
+            className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-3.5 py-2 text-xs font-bold text-ink hover:border-purple"
+          >
+            <Download className="h-4 w-4 text-emerald-600" />
+            تصدير Excel (.xlsx)
+          </a>
           <button
             type="button"
             onClick={handleExportCsv}
             className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-3.5 py-2 text-xs font-bold text-ink hover:border-purple"
           >
             <Download className="h-4 w-4 text-purple" />
-            تصدير Excel/CSV
+            تصدير CSV
           </button>
           <button
             type="button"
-            onClick={() => setManualOpen(true)}
+            onClick={() => {
+              setManualError(null);
+              setManualOpen(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-xl bg-purple px-4 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-plum"
           >
             <Plus className="h-4 w-4" />
@@ -207,6 +176,11 @@ function AdminOrdersContent() {
           </button>
         </div>
       </div>
+      {manualError && (
+        <div className="rounded-xl bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700">
+          {manualError}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-col gap-3 sm:flex-row">
@@ -309,14 +283,23 @@ function AdminOrdersContent() {
                   </p>
                 </div>
 
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={`/api/admin/invoices/${selected.id}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-purple px-3 py-2 text-xs font-bold text-white hover:bg-plum"
+                  >
+                    <Download className="h-4 w-4" />
+                    تحميل PDF
+                  </a>
                   <Link
                     href={`/admin/invoice/${selected.id}`}
                     target="_blank"
                     className="inline-flex items-center gap-1.5 rounded-xl border border-purple/30 bg-purple/5 px-3 py-2 text-xs font-bold text-purple hover:bg-purple/10"
                   >
                     <FileText className="h-4 w-4" />
-                    فاتورة PDF عربية
+                    معاينة / طباعة
                   </Link>
                   <a
                     href={buildWhatsAppLink(

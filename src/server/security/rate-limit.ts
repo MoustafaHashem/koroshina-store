@@ -8,45 +8,43 @@ export async function getClientIpHash(): Promise<string> {
   const forwarded = h.get("x-forwarded-for") ?? "127.0.0.1";
   const ip = forwarded.split(",")[0].trim();
   const salt = process.env.AUTH_SECRET ?? "koroshina-salt";
-  return crypto.createHash("sha256").update(`${ip}:${salt}`).digest("hex").slice(0, 24);
+  return crypto
+    .createHash("sha256")
+    .update(`${ip}:${salt}`)
+    .digest("hex")
+    .slice(0, 24);
 }
 
 /**
- * Postgres-backed fixed-window rate limiter.
+ * Atomic Postgres-backed fixed-window rate limiter using INSERT ... ON CONFLICT ... RETURNING.
  */
 export async function checkRateLimit(
   bucketKey: string,
   limit: number,
   windowMs: number
 ): Promise<{ allowed: boolean; remaining: number }> {
-  // Relax rate limit locally during development testing (strict in production)
-  const effectiveLimit =
-    process.env.NODE_ENV === "development" ? Math.max(limit, 50) : limit;
   const now = new Date();
-  const existing = await prisma.rateLimit.findUnique({
-    where: { key: bucketKey },
-  });
+  const windowThreshold = new Date(now.getTime() - windowMs);
 
-  if (!existing || now.getTime() - existing.windowStart.getTime() > windowMs) {
-    await prisma.rateLimit.upsert({
-      where: { key: bucketKey },
-      create: { key: bucketKey, windowStart: now, count: 1 },
-      update: { windowStart: now, count: 1 },
-    });
-    return { allowed: true, remaining: effectiveLimit - 1 };
-  }
+  const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+    INSERT INTO "RateLimit" ("key", "windowStart", "count")
+    VALUES (${bucketKey}, ${now}, 1)
+    ON CONFLICT ("key") DO UPDATE
+    SET
+      "count" = CASE
+        WHEN "RateLimit"."windowStart" < ${windowThreshold} THEN 1
+        ELSE "RateLimit"."count" + 1
+      END,
+      "windowStart" = CASE
+        WHEN "RateLimit"."windowStart" < ${windowThreshold} THEN ${now}
+        ELSE "RateLimit"."windowStart"
+      END
+    RETURNING "count"
+  `;
 
-  if (existing.count >= effectiveLimit) {
-    return { allowed: false, remaining: 0 };
-  }
-
-  const updated = await prisma.rateLimit.update({
-    where: { key: bucketKey },
-    data: { count: { increment: 1 } },
-  });
-
+  const count = Number(rows[0]?.count ?? 1);
   return {
-    allowed: updated.count <= effectiveLimit,
-    remaining: Math.max(0, effectiveLimit - updated.count),
+    allowed: count <= limit,
+    remaining: Math.max(0, limit - count),
   };
 }

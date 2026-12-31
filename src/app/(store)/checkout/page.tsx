@@ -1,8 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import imageCompression from "browser-image-compression";
+import { trackEvent } from "@/lib/analytics";
 import {
   AlertCircle,
   Check,
@@ -78,11 +80,13 @@ export default function CheckoutPage() {
   const [fullChannel, setFullChannel] = useState<PaymentChannel>("INSTAPAY");
   const [copiedTarget, setCopiedTarget] = useState(false);
 
+  const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [receiptDataUrl, setReceiptDataUrl] = useState<string>("");
   const [receiptName, setReceiptName] = useState<string>("");
   const [transactionRef, setTransactionRef] = useState("");
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [serverQuote, setServerQuote] = useState<ReturnType<typeof calculateQuote> | null>(null);
   const [confirmedOrder, setConfirmedOrder] = useState<{
     orderNumber: string;
     total: number;
@@ -102,10 +106,11 @@ export default function CheckoutPage() {
   const paymentPlan: PaymentPlan =
     paymentOption === "FULL" ? "FULL" : "DEPOSIT_COD";
 
-  const quote = calculateQuote(
+  const localQuote = calculateQuote(
     {
       items,
       governorate,
+      requireGovernorate: true,
       couponCode: appliedCoupon,
       usePoints: isLoggedIn && usePoints,
       userPointsBalance: isLoggedIn ? customer.pointsBalance : 0,
@@ -114,6 +119,54 @@ export default function CheckoutPage() {
     },
     { products, discounts, coupons, shippingZones, settings }
   );
+
+  useEffect(() => {
+    if (items.length === 0) {
+      setServerQuote(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch("/api/quote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            items,
+            governorate,
+            requireGovernorate: true,
+            couponCode: appliedCoupon || undefined,
+            usePoints: isLoggedIn && usePoints,
+            paymentChannel,
+            paymentPlan,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.quote) setServerQuote(data.quote);
+        }
+      } catch {
+        // ignore abort
+      }
+    }, 180);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [items, governorate, appliedCoupon, isLoggedIn, usePoints, paymentChannel, paymentPlan]);
+
+  const quote = serverQuote ?? localQuote;
+
+  useEffect(() => {
+    if (items.length > 0 && quote.total > 0) {
+      trackEvent("begin_checkout", {
+        currency: "EGP",
+        value: Math.round(quote.total / 100),
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const coveredZones = shippingZones.filter((z) => z.isCovered);
   const codAllowed = quote.shippingZone?.codAvailable ?? true;
@@ -128,171 +181,46 @@ export default function CheckoutPage() {
     }
   };
 
-  const handleReceiptChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleReceiptChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!file.type.startsWith("image/")) {
       setFormError("يرجى رفع صورة فقط (JPG أو PNG).");
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setFormError("الحد الأقصى لحجم صورة الإيصال هو ٥ ميجابايت.");
+    if (file.size > 10 * 1024 * 1024) {
+      setFormError("الحد الأقصى لحجم صورة الإيصال هو ١٠ ميجابايت قبل الضغط.");
       return;
     }
     setFormError(null);
     setReceiptName(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") setReceiptDataUrl(reader.result);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await imageCompression(file, {
+        maxSizeMB: 1.5,
+        maxWidthOrHeight: 1600,
+        useWebWorker: true,
+      });
+      setReceiptFile(compressed);
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") setReceiptDataUrl(reader.result);
+      };
+      reader.readAsDataURL(compressed);
+    } catch {
+      setReceiptFile(file);
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") setReceiptDataUrl(reader.result);
+      };
+      reader.readAsDataURL(file);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (confirmedOrder) {
-    const waText = [
-      `أهلاً Koroshina 💜`,
-      `قمت بتأكيد طلب رقم ${confirmedOrder.orderNumber}`,
-      `الاسم: ${confirmedOrder.customerName}`,
-      `الإجمالي: ${formatEGP(confirmedOrder.total)}`,
-      `المحوّل الآن: ${formatEGP(confirmedOrder.amountDueNow)}`,
-      confirmedOrder.remainderCOD > 0
-        ? `الباقي عند الاستلام: ${formatEGP(confirmedOrder.remainderCOD)}`
-        : `تم الدفع بالكامل`,
-    ].join("\n");
-
-    return (
-      <div className="mx-auto max-w-xl px-4 py-10 sm:py-14">
-        <div className="rounded-3xl border-2 border-emerald-200 bg-surface p-6 text-center shadow-xl sm:p-8">
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
-            <CheckCircle2 className="h-10 w-10" />
-          </div>
-
-          <h1 className="mt-4 text-2xl font-extrabold text-ink">
-            تم استلام طلبك بنجاح! 💜
-          </h1>
-          <p className="mt-1.5 text-sm text-muted">
-            طلبك الآن في حالة{" "}
-            <strong className="text-amber-700">بانتظار مراجعة العربون</strong>،
-            وسنتواصل معكِ فور التأكيد.
-          </p>
-
-          {/* Order Number Box with Copy */}
-          <div className="mt-5 rounded-2xl border border-gold/60 bg-gold-light/60 p-4">
-            <div className="text-xs font-bold text-muted">رقم الطلب الخاص بكِ</div>
-            <div className="mt-1 flex items-center justify-center gap-3">
-              <span
-                className="text-2xl font-extrabold tracking-wider text-plum"
-                dir="ltr"
-              >
-                {confirmedOrder.orderNumber}
-              </span>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(
-                      confirmedOrder.orderNumber
-                    );
-                    setCopiedOrderNum(true);
-                    setTimeout(() => setCopiedOrderNum(false), 2000);
-                  } catch {
-                    // ignore
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-lg bg-purple px-3 py-1.5 text-xs font-bold text-white"
-              >
-                {copiedOrderNum ? (
-                  <>
-                    <Check className="h-3.5 w-3.5" />
-                    تم النسخ
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" />
-                    نسخ
-                  </>
-                )}
-              </button>
-            </div>
-
-            <div className="mt-3 flex flex-wrap justify-center gap-4 border-t border-gold/30 pt-3 text-xs font-bold text-ink">
-              <span>الإجمالي: {formatEGP(confirmedOrder.total)}</span>
-              <span>المحوّل: {formatEGP(confirmedOrder.amountDueNow)}</span>
-              {confirmedOrder.remainderCOD > 0 && (
-                <span>
-                  عند الاستلام: {formatEGP(confirmedOrder.remainderCOD)}
-                </span>
-              )}
-            </div>
-          </div>
-
-          {/* Guest vs Logged-in helper note */}
-          {!isLoggedIn ? (
-            <p className="mt-4 rounded-xl bg-cream px-4 py-2.5 text-xs font-semibold text-muted">
-              احتفظي برقم الطلب (<strong dir="ltr">{confirmedOrder.orderNumber}</strong>)
-              ورقم موبايلك (<strong dir="ltr">{confirmedOrder.phone}</strong>) لمتابعة
-              حالة طلبك في أي وقت من صفحة تتبع الطلب.
-            </p>
-          ) : (
-            <p className="mt-4 rounded-xl bg-purple/5 px-4 py-2.5 text-xs font-semibold text-purple">
-              تم ربط الطلب بحسابك ✨ يمكنك متابعته في أي وقت من صفحة «طلباتي» في
-              حسابك، وستُضاف نقاط الولاء تلقائياً عند التسليم.
-            </p>
-          )}
-
-          {/* Action Buttons */}
-          <div className="mt-6 flex flex-col gap-2.5">
-            {isLoggedIn ? (
-              <Link
-                href="/account"
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-purple py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-plum"
-              >
-                <User className="h-4 w-4" />
-                <span>تابعي طلبك من حسابك على طول</span>
-              </Link>
-            ) : (
-              <Link
-                href={`/track-order?order=${encodeURIComponent(
-                  confirmedOrder.orderNumber
-                )}&phone=${encodeURIComponent(confirmedOrder.phone)}`}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-purple py-3.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-plum"
-              >
-                <PackageSearch className="h-4 w-4" />
-                <span>تتبع طلبك الآن</span>
-              </Link>
-            )}
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <a
-                href={buildWhatsAppLink(settings.whatsappNumber, waText)}
-                target="_blank"
-                rel="noreferrer"
-                className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 py-3 text-sm font-extrabold text-white transition hover:bg-emerald-700"
-              >
-                <MessageCircle className="h-4 w-4" />
-                <span>تابعي عبر واتساب</span>
-              </a>
-              <Link
-                href={`/track-order?order=${encodeURIComponent(
-                  confirmedOrder.orderNumber
-                )}&phone=${encodeURIComponent(confirmedOrder.phone)}`}
-                className="flex items-center justify-center gap-2 rounded-xl border border-purple/30 bg-surface py-3 text-sm font-bold text-purple transition hover:bg-cream"
-              >
-                <PackageSearch className="h-4 w-4" />
-                <span>صفحة تتبع الطلب</span>
-              </Link>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (settings.storePaused) {
+    if (settings.storePaused) {
       setFormError(settings.pauseMessage);
       return;
     }
@@ -316,7 +244,7 @@ export default function CheckoutPage() {
       setFormError("يرجى كتابة العنوان بالتفصيل.");
       return;
     }
-    if (!receiptDataUrl) {
+    if (!receiptFile && !receiptDataUrl) {
       setFormError("رفع صورة إيصال التحويل (سكرين شوت) إجباري لتأكيد الطلب.");
       return;
     }
@@ -327,27 +255,42 @@ export default function CheckoutPage() {
 
     setSubmitting(true);
     try {
+      const payload = {
+        items,
+        customerName: customerName.trim(),
+        phone: normalizeEgyptPhone(phone),
+        governorate,
+        addressLine: addressLine.trim(),
+        customerNotes: customerNotes.trim() || undefined,
+        couponCode: appliedCoupon || undefined,
+        usePoints: isLoggedIn && usePoints,
+        paymentChannel,
+        paymentPlan: codAllowed ? paymentPlan : "FULL",
+        transactionRef: transactionRef.trim() || undefined,
+        expectedQuoteHash: serverQuote?.quoteHash,
+        termsAccepted: true,
+      };
+
+      const formData = new FormData();
+      formData.append("payload", JSON.stringify(payload));
+      if (receiptFile) {
+        formData.append("receipt", receiptFile, receiptName || "receipt.jpg");
+      }
+
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          items,
-          customerName: customerName.trim(),
-          phone: normalizeEgyptPhone(phone),
-          governorate,
-          addressLine: addressLine.trim(),
-          customerNotes: customerNotes.trim() || undefined,
-          couponCode: appliedCoupon || undefined,
-          usePoints: isLoggedIn && usePoints,
-          paymentChannel,
-          paymentPlan: codAllowed ? paymentPlan : "FULL",
-          receiptDataUrl,
-          transactionRef: transactionRef.trim() || undefined,
-          termsAccepted: true,
-        }),
+        body: receiptFile
+          ? formData
+          : JSON.stringify({ ...payload, receiptDataUrl }),
+        headers: receiptFile
+          ? undefined
+          : { "Content-Type": "application/json" },
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
+        if (data.code === "PRICE_CHANGED" && data.quote) {
+          setServerQuote(data.quote);
+        }
         const msg: string = data.error ?? "تعذر تأكيد الطلب حالياً.";
         if (msg.includes("كود الخصم")) {
           setAppliedCoupon("");
@@ -365,6 +308,11 @@ export default function CheckoutPage() {
         phone: normalizeEgyptPhone(phone),
         customerName: customerName.trim(),
       };
+      trackEvent("purchase", {
+        transaction_id: snapshot.orderNumber,
+        currency: "EGP",
+        value: Math.round(snapshot.total / 100),
+      });
       setConfirmedOrder(snapshot);
       clearCart();
       window.scrollTo({ top: 0, behavior: "smooth" });

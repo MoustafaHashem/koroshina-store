@@ -12,8 +12,8 @@ const trackSchema = z.object({
 export async function POST(req: Request) {
   try {
     const ipHash = await getClientIpHash();
-    const rl = await checkRateLimit(`track:${ipHash}`, 5, 10 * 60 * 1000);
-    if (!rl.allowed) {
+    const ipRl = await checkRateLimit(`track:ip:${ipHash}`, 5, 10 * 60 * 1000);
+    if (!ipRl.allowed) {
       return NextResponse.json(
         {
           error:
@@ -33,6 +33,21 @@ export async function POST(req: Request) {
     }
 
     const orderNumber = parsed.data.orderNumber.trim().toUpperCase();
+    const orderRl = await checkRateLimit(
+      `track:ord:${orderNumber}`,
+      5,
+      10 * 60 * 1000
+    );
+    if (!orderRl.allowed) {
+      return NextResponse.json(
+        {
+          error:
+            "تم تجاوز عدد محاولات البحث لهذا الطلب. يرجى الانتظار ١٠ دقائق.",
+        },
+        { status: 429 }
+      );
+    }
+
     const phone = normalizeEgyptPhone(parsed.data.phone);
 
     const order = await prisma.order.findFirst({
@@ -66,7 +81,15 @@ export async function POST(req: Request) {
       );
     }
 
-    return NextResponse.json({ order });
+    // Only expose first name (minimize PII)
+    const firstName = order.customerName.trim().split(/\s+/)[0] || order.customerName;
+
+    return NextResponse.json({
+      order: {
+        ...order,
+        customerName: firstName,
+      },
+    });
   } catch (err) {
     console.error("Track order error:", err);
     return NextResponse.json(

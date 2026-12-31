@@ -7,6 +7,13 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
+    const [session, admin] = await Promise.all([
+      auth().catch(() => null),
+      getCurrentAdmin().catch(() => null),
+    ]);
+
+    const isAdmin = Boolean(admin);
+
     const [
       categories,
       subSections,
@@ -21,13 +28,15 @@ export async function GET() {
       courseRow,
       pages,
       faqs,
-      session,
-      admin,
     ] = await Promise.all([
-      prisma.category.findMany({ orderBy: { sortOrder: "asc" } }),
+      prisma.category.findMany({
+        where: isAdmin ? undefined : { isActive: true },
+        orderBy: { sortOrder: "asc" },
+      }),
       prisma.subSection.findMany({ orderBy: { sortOrder: "asc" } }),
       prisma.optionPreset.findMany({ orderBy: { sortOrder: "asc" } }),
       prisma.product.findMany({
+        where: isAdmin ? undefined : { status: "ACTIVE" },
         include: {
           images: { orderBy: { sortOrder: "asc" } },
           options: { orderBy: { sortOrder: "asc" } },
@@ -36,20 +45,37 @@ export async function GET() {
         },
         orderBy: { createdAt: "desc" },
       }),
-      prisma.heroSlide.findMany({ orderBy: { sortOrder: "asc" } }),
-      prisma.discount.findMany({ orderBy: { createdAt: "desc" } }),
-      prisma.coupon.findMany({ orderBy: { createdAt: "desc" } }),
-      prisma.shippingZone.findMany({ orderBy: { sortOrder: "asc" } }),
+      prisma.heroSlide.findMany({
+        where: isAdmin ? undefined : { isActive: true },
+        orderBy: { sortOrder: "asc" },
+      }),
+      prisma.discount.findMany({
+        where: isAdmin ? undefined : { isActive: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      // NEVER expose coupon codes to non-admin visitors!
+      isAdmin
+        ? prisma.coupon.findMany({ orderBy: { createdAt: "desc" } })
+        : Promise.resolve([]),
+      prisma.shippingZone.findMany({
+        where: isAdmin ? undefined : { isCovered: true },
+        orderBy: { sortOrder: "asc" },
+      }),
       prisma.storeSetting.findUnique({ where: { id: 1 } }),
       prisma.review.findMany({
+        where: isAdmin ? undefined : { status: "APPROVED" },
         include: { images: true },
         orderBy: { createdAt: "desc" },
       }),
       prisma.course.findUnique({ where: { id: "koroshina-classes" } }),
-      prisma.page.findMany({ orderBy: { slug: "asc" } }),
-      prisma.faqItem.findMany({ orderBy: { sortOrder: "asc" } }),
-      auth().catch(() => null),
-      getCurrentAdmin().catch(() => null),
+      prisma.page.findMany({
+        where: isAdmin ? undefined : { isPublished: true },
+        orderBy: { slug: "asc" },
+      }),
+      prisma.faqItem.findMany({
+        where: isAdmin ? undefined : { isActive: true },
+        orderBy: { sortOrder: "asc" },
+      }),
     ]);
 
     const products = productsRaw.map((p) => {
@@ -61,7 +87,7 @@ export async function GET() {
                 p.reviews.reduce((a, r) => a + r.rating, 0) / ratingCount
               ).toFixed(1)
             )
-          : 5.0;
+          : 0;
       return {
         id: p.id,
         code: p.code,
@@ -77,8 +103,9 @@ export async function GET() {
         outOfStockBehavior: p.outOfStockBehavior,
         leadTimeMinDays: p.leadTimeMinDays ?? undefined,
         leadTimeMaxDays: p.leadTimeMaxDays ?? undefined,
-        materialsCostType: p.materialsCostType ?? undefined,
-        materialsCostValue: p.materialsCostValue ?? undefined,
+        // Never leak internal materials cost settings to non-admin shoppers
+        materialsCostType: isAdmin ? (p.materialsCostType ?? undefined) : undefined,
+        materialsCostValue: isAdmin ? (p.materialsCostValue ?? undefined) : undefined,
         allowCustomName: p.allowCustomName,
         customNameMaxLen: p.customNameMaxLen,
         allowNotes: p.allowNotes,
@@ -170,7 +197,8 @@ export async function GET() {
         }));
         customerOrders = user.orders.map((o) => ({
           ...o,
-          receiptDataUrl: undefined, // Never expose receipt URL to customer
+          receiptPublicId: undefined,
+          receiptDataUrl: undefined,
           pointsAwarded: Boolean(o.pointsAwardedAt),
           stockReleased: Boolean(o.stockReleasedAt),
           termsAcceptedAt: o.termsAcceptedAt.toISOString(),
@@ -186,7 +214,7 @@ export async function GET() {
     // Admin-only data
     let adminOrders: unknown[] = [];
     let courseRegistrations: unknown[] = [];
-    if (admin) {
+    if (isAdmin) {
       const [ords, regs] = await Promise.all([
         prisma.order.findMany({
           include: { items: true, history: { orderBy: { createdAt: "asc" } } },
@@ -219,27 +247,66 @@ export async function GET() {
       }));
     }
 
-    const visibleReviews = admin
-      ? reviewsRaw
-      : reviewsRaw.filter((r) => r.status === "APPROVED");
-
     return NextResponse.json({
       categories,
       subSections,
       optionPresets,
       products,
       heroSlides,
-      discounts,
-      coupons,
-      shippingZones,
+      discounts: discounts.map((d) => ({
+        id: d.id,
+        name: d.name,
+        scope: d.scope,
+        categoryId: d.categoryId ?? undefined,
+        subSectionId: d.subSectionId ?? undefined,
+        productId: d.productId ?? undefined,
+        type: d.type,
+        value: d.value,
+        isActive: d.isActive,
+        startsAt: d.startsAt?.toISOString(),
+        endsAt: d.endsAt?.toISOString(),
+      })),
+      coupons: coupons.map((c) => ({
+        id: c.id,
+        code: c.code,
+        type: c.type,
+        value: c.value,
+        maxDiscount: c.maxDiscount ?? undefined,
+        minSubtotal: c.minSubtotal ?? undefined,
+        scope: c.scope,
+        categoryId: c.categoryId ?? undefined,
+        subSectionId: c.subSectionId ?? undefined,
+        productId: c.productId ?? undefined,
+        usageLimit: c.usageLimit ?? undefined,
+        perCustomerLimit: c.perCustomerLimit ?? undefined,
+        usedCount: c.usedCount,
+        isActive: c.isActive,
+        startsAt: c.startsAt?.toISOString(),
+        endsAt: c.endsAt?.toISOString(),
+      })),
+      shippingZones: shippingZones.map((z) => ({
+        id: z.id,
+        governorate: z.governorate,
+        area: z.area ?? undefined,
+        fee: z.fee,
+        etaMinDays: z.etaMinDays,
+        etaMaxDays: z.etaMaxDays,
+        isCovered: z.isCovered,
+        codAvailable: z.codAvailable,
+        sortOrder: z.sortOrder,
+      })),
       settings: settingsRow,
-      reviews: visibleReviews.map((r) => ({
+      reviews: reviewsRaw.map((r) => ({
         id: r.id,
         productId: r.productId ?? undefined,
         authorName: r.authorName,
         rating: r.rating,
         comment: r.comment,
-        images: r.images.map((i) => i.url),
+        images: r.images.map((i) =>
+          i.deliveryType === "authenticated" && isAdmin
+            ? `/api/admin/receipts/review/${i.id}`
+            : i.url
+        ),
         status: r.status,
         isVerifiedBuyer: r.isVerifiedBuyer,
         isFeatured: r.isFeatured,
@@ -259,9 +326,9 @@ export async function GET() {
       customer,
       wishlist,
       loyaltyTransactions,
-      orders: admin ? adminOrders : customerOrders,
+      orders: isAdmin ? adminOrders : customerOrders,
       courseRegistrations,
-      isAdminLoggedIn: Boolean(admin),
+      isAdminLoggedIn: isAdmin,
     });
   } catch (err) {
     console.error("Bootstrap error:", err);

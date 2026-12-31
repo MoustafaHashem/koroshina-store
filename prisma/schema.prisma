@@ -195,7 +195,7 @@ model Admin {
   passwordHash       String
   failedAttempts     Int       @default(0)
   lockedUntil        DateTime?
-  mustChangePassword Boolean   @default(false)
+  mustChangePassword Boolean   @default(true)
   lastLoginAt        DateTime?
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
@@ -324,6 +324,8 @@ model ProductImage {
   productId String
   url       String
   publicId  String?
+  width     Int?
+  height    Int?
   alt       String?
   sortOrder Int      @default(0)
   createdAt DateTime @default(now())
@@ -379,18 +381,22 @@ model Order {
   orderNumber      String         @unique
   userId           String?
   source           OrderSource    @default(WEBSITE)
+  createdByAdminId String?
   customerName     String
   phone            String
+  altPhone         String?
   governorate      String
   area             String?
   addressLine      String
   customerNotes    String?
+  shippingZoneId   String?
   shippingZoneFee  Int
   shippingCharged  Int
   subtotal         Int
   discountTotal    Int            @default(0)
   discountSource   DiscountSource @default(NONE)
   discountLabel    String?
+  couponId         String?
   couponCode       String?
   pointsRedeemed   Int            @default(0)
   pointsValue      Int            @default(0)
@@ -414,6 +420,10 @@ model Order {
   courierName      String?
   trackingNumber   String?
   adminNotes       String?
+  confirmedAt      DateTime?
+  shippedAt        DateTime?
+  deliveredAt      DateTime?
+  cancelledAt      DateTime?
   ipHash           String?
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
@@ -523,6 +533,8 @@ model Coupon {
   minSubtotal      Int?
   scope            DiscountScope @default(STORE)
   categoryId       String?
+  subSectionId     String?
+  productId        String?
   usageLimit       Int?
   perCustomerLimit Int?
   usedCount        Int           @default(0)
@@ -535,7 +547,7 @@ model Coupon {
 
 model ShippingZone {
   id           String   @id @default(cuid())
-  governorate  String   @unique
+  governorate  String
   area         String?
   fee          Int
   etaMinDays   Int      @default(2)
@@ -545,6 +557,8 @@ model ShippingZone {
   sortOrder    Int      @default(0)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+
+  @@index([governorate])
 }
 
 // ==========================================================
@@ -555,6 +569,7 @@ model Review {
   id              String       @id @default(cuid())
   productId       String?
   userId          String?
+  orderId         String?
   authorName      String
   rating          Int
   comment         String       @db.Text
@@ -648,6 +663,7 @@ model StoreSetting {
   storePaused                 Boolean    @default(false)
   pauseMessage                String     @default("نستقبل الطلبات الجديدة قريباً جداً، شكراً لصبرك 💜")
   pendingOrderAutoCancelHours Int?
+  receiptMaxMB                Int        @default(5)
   ga4Id                       String     @default("")
   metaPixelId                 String     @default("")
   updatedAt                   DateTime   @updatedAt
