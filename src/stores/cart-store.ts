@@ -12,6 +12,7 @@ interface CartState {
   addItem: (item: Omit<CartItemInput, "key">) => void;
   updateQuantity: (key: string, quantity: number) => void;
   removeItem: (key: string) => void;
+  pruneInvalidItems: (validProductIds: string[]) => void;
   clearCart: () => void;
 }
 
@@ -28,15 +29,7 @@ function makeItemKey(item: Omit<CartItemInput, "key">): string {
 export const useCartStore = create<CartState>()(
   persist(
     (set) => ({
-      items: [
-        {
-          key: "prod-1|o1-c1|o1-s2||",
-          productId: "prod-1",
-          colorOptionId: "o1-c1",
-          sizeOptionId: "o1-s2",
-          quantity: 1,
-        },
-      ],
+      items: [],
       isDrawerOpen: false,
       openDrawer: () => set({ isDrawerOpen: true }),
       closeDrawer: () => set({ isDrawerOpen: false }),
@@ -74,6 +67,13 @@ export const useCartStore = create<CartState>()(
         set((state) => ({
           items: state.items.filter((i) => i.key !== key),
         })),
+      pruneInvalidItems: (validProductIds) =>
+        set((state) => {
+          const validSet = new Set(validProductIds);
+          const next = state.items.filter((i) => validSet.has(i.productId));
+          if (next.length === state.items.length) return state;
+          return { items: next };
+        }),
       clearCart: () => set({ items: [] }),
     }),
     {
