@@ -46,11 +46,37 @@ export async function GET(
   }
 
   const signedUrl = getSignedReceiptUrl(publicId, format, 300);
-  return NextResponse.redirect(signedUrl, {
-    status: 302,
+
+  // Proxy the authenticated image server-side so:
+  // 1) The signed Cloudinary URL is never exposed to the browser,
+  // 2) `Content-Disposition: inline` guarantees <img> rendering (private_download_url sends attachment),
+  // 3) No cross-origin CSP/redirect issues.
+  const upstream = await fetch(signedUrl, { cache: "no-store" });
+  if (!upstream.ok) {
+    console.error("Cloudinary receipt fetch failed:", upstream.status, publicId);
+    return NextResponse.json(
+      { error: "Failed to load receipt image" },
+      { status: 502 }
+    );
+  }
+
+  const contentType =
+    upstream.headers.get("content-type") ||
+    (format === "png"
+      ? "image/png"
+      : format === "webp"
+        ? "image/webp"
+        : "image/jpeg");
+  const buffer = await upstream.arrayBuffer();
+
+  return new NextResponse(buffer, {
+    status: 200,
     headers: {
+      "Content-Type": contentType,
+      "Content-Disposition": "inline",
       "Cache-Control": "no-store, no-cache, must-revalidate",
       "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
